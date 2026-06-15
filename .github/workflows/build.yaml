@@ -1,0 +1,51 @@
+---
+name: Build & publish add-on image
+
+# Builds the add-on per-arch and pushes to GHCR so HA can PULL it
+# (config.yaml `image: ghcr.io/.../{arch}`) instead of building on the HA box.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "wireguard-gateway/**"
+      - ".github/workflows/build.yaml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        arch: [aarch64, amd64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read add-on version
+        id: meta
+        run: |
+          version=$(yq -r '.version' wireguard-gateway/config.yaml)
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The official Home Assistant builder resolves build.yaml's per-arch
+      # BUILD_FROM, builds wireguard-gateway/, and pushes the tag we give it.
+      - name: Build & push (${{ matrix.arch }})
+        uses: home-assistant/builder@master
+        with:
+          args: >-
+            --${{ matrix.arch }}
+            --target /data/wireguard-gateway
+            --image "ha-wireguard-gateway/${{ matrix.arch }}"
+            --docker-hub "ghcr.io/${{ github.repository_owner }}"
+            --addon
+            --version "${{ steps.meta.outputs.version }}"

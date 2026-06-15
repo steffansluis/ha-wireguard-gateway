@@ -1,0 +1,33 @@
+#!/command/with-contenv bashio
+# ==============================================================================
+# WireGuard Gateway — LAN→tunnel userspace TCP relay.
+#
+# ADDED service (alongside upstream's wireguard + api + status; none are touched).
+# Accept on container :443 (published to the HA-box port) and originate a NEW
+# connection to relay_target — a host:port reached THROUGH the tunnel.
+#
+# A locally-originated socket routes out wg0 with NO kernel forwarding — which is
+# why this works on HAOS where ip_forward/DNAT cannot (read-only /proc/sys). socat
+# is a transparent byte pipe, so a client's TLS/SNI reaches the target intact and
+# an HTTPS reverse proxy on the far side can route by SNI/Host as usual.
+# ==============================================================================
+declare relay_target
+
+relay_target=$(bashio::config 'relay_target')
+if ! bashio::var.has_value "${relay_target}"; then
+    bashio::exit.nok "No 'relay_target' configured (expected host:port reachable via the tunnel)"
+fi
+
+# Wait for wg0 so the first relayed connection has a route out the tunnel
+# (wireguard runs as a sibling s6 service; it may still be coming up).
+bashio::log.info "Relay: waiting for wg0 to come up..."
+while ! ip link show wg0 >/dev/null 2>&1; do
+    sleep 2
+done
+
+bashio::log.info "Relay: container :443 → ${relay_target} (through the tunnel)"
+
+# fork = one child per inbound connection; reuseaddr = clean restarts.
+exec socat -d \
+    TCP-LISTEN:443,fork,reuseaddr \
+    "TCP:${relay_target}"

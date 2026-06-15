@@ -1,0 +1,8 @@
+---
+# Per-arch base = the upstream PREBUILT WireGuard add-on image (wg-quick +
+# wireguard-go already compiled). The local Dockerfile only layers socat + the
+# relay service on top, so builds are fast and the VPN binaries track upstream.
+# Bump the tag here (and it flows via BUILD_FROM) to adopt a newer upstream WG.
+build_from:
+  aarch64: ghcr.io/hassio-addons/wireguard/aarch64:0.13.0
+  amd64: ghcr.io/hassio-addons/wireguard/amd64:0.13.0

@@ -1,0 +1,106 @@
+---
+# WireGuard Gateway — a DROP-IN superset of the hassio-addons WireGuard add-on:
+# byte-identical VPN behaviour PLUS a userspace TCP relay so local-LAN clients
+# (and Home Assistant itself) can reach a service that lives ON the WireGuard
+# overlay, over a published port, WITHOUT joining the VPN.
+#
+# Typical use: HAOS runs the WireGuard *server*; some service you care about sits
+# behind a peer (e.g. a reverse proxy on a remote network reachable through the
+# tunnel). You want LAN devices to reach it by hitting the HA box on a port,
+# without installing WireGuard on every device.
+#
+# DROP-IN GUARANTEE: this inherits the upstream prebuilt image and only ADDS a
+# relay service + one published port. The upstream services (the VPN on wg0, the
+# peers-status API on :80) and the ENTIRE upstream `server:`/`peers:` schema are
+# unchanged — copy your existing config across verbatim and every peer keeps
+# working (the server key persists at /ssl/wireguard/private_key, mapped ssl:rw).
+#
+# WHY A RELAY, NOT KERNEL DNAT: HAOS mounts /proc/sys read-only, so
+# net.ipv4.ip_forward can't be set → kernel forwarding/DNAT is impossible, and a
+# failing post_up aborts wg-quick (drops the tunnel). socat instead originates a
+# NEW connection that routes out wg0 with no forwarding; it's a transparent byte
+# pipe, so a client's TLS/SNI reaches the target (e.g. an HTTPS reverse proxy on
+# the far side), which can route by SNI/Host exactly as for a tunnel-native client.
+#
+#   LAN client → HA box:443 →[publish]→ container:443 → socat → wg0 → relay_target
+
+name: WireGuard Gateway
+version: "1.0.0"
+slug: wireguard_gateway
+description: >-
+  WireGuard (drop-in) + a userspace TCP relay, so LAN clients reach a service on
+  the tunnel without joining the VPN (HA-box port → tunnel → relay_target).
+arch:
+  - aarch64
+  - amd64
+init: false
+# Built per-arch and published to GHCR (see .github/workflows). HA pulls
+# `{image}:{version}` — `version` above MUST match a pushed image tag.
+image: ghcr.io/steffansluis/ha-wireguard-gateway/{arch}
+# Upstream ports UNCHANGED (80 status API unpublished; 51820 the VPN) + a NEW
+# 443/tcp for the relay, published to host :443. Change the host side in the
+# add-on Network panel if 443 is taken on your HA box.
+ports:
+  80/tcp: null
+  443/tcp: 443
+  51820/udp: 51820
+ports_description:
+  80/tcp: WireGuard peers status API
+  443/tcp: "Relay: LAN → service on the tunnel"
+  51820/udp: "WireGuard: forward this port in your router"
+hassio_api: true
+privileged:
+  - NET_ADMIN
+devices:
+  - /dev/net/tun
+map:
+  - ssl:rw
+# `relay_target` (host:port reached THROUGH the tunnel) is the only added option;
+# everything below mirrors upstream so a stock config pastes in unchanged. The
+# default is a placeholder — set it to your tunnel-side service.
+options:
+  relay_target: 10.0.0.1:443
+  server:
+    host: myautomatedhome.duckdns.org
+    addresses:
+      - 172.27.66.1
+    dns: []
+  peers:
+    - name: hassio
+      addresses:
+        - 172.27.66.2
+      allowed_ips: []
+      client_allowed_ips: []
+schema:
+  relay_target: str
+  log_level: list(trace|debug|info|notice|warning|error|fatal)?
+  server:
+    host: str
+    interface: match(^wg([0-9])+$)?
+    addresses:
+      - str
+    dns:
+      - str
+    private_key: password?
+    public_key: str?
+    fwmark: str?
+    table: str?
+    pre_up: str?
+    pre_down: str?
+    post_up: str?
+    post_down: str?
+    mtu: int?
+  peers:
+    - name: match(^[a-zA-Z0-9\d](?:[a-zA-Z0-9\d]|-(?=[a-zA-Z0-9\d])){0,32}$)
+      private_key: str?
+      public_key: str?
+      addresses:
+        - str
+      allowed_ips:
+        - str
+      client_allowed_ips:
+        - str
+      persistent_keep_alive: int?
+      endpoint: str?
+      pre_shared_key: str?
+      fwmark: str?
