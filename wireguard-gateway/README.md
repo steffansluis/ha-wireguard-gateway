@@ -101,6 +101,10 @@ can only ever be delivered to whichever peer claims it:
 
 - Add `224.0.0.251/32` to that peer's `allowed_ips` here **and** to the client's
   `AllowedIPs`, or announcements are dropped with `-ENOKEY`.
+  > ⚠️ `allowed_ips` **replaces** the peer's addresses, it does not extend them —
+  > upstream `config.sh` uses one or the other, never both. List the peer's own
+  > `/32` as well or you cut that peer off the tunnel completely:
+  > `allowed_ips: ["172.27.66.3/32", "224.0.0.251/32"]`
 - On a Linux client also run `ip link set <wg iface> multicast on` — WireGuard
   interfaces have no `MULTICAST` flag by default.
 - Other peers can still discover the device opportunistically, since avahi

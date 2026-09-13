@@ -100,7 +100,10 @@ WG client → wg0:<port> → socat → LAN → <device>:<port>
 4. **Multicast over WireGuard reaches at most ONE peer.** `wg_xmit` resolves the
    destination via `wg_allowedips_lookup_dst` — a longest-prefix match to a
    *single* peer; with no match the packet is dropped `-ENOKEY` plus an ICMP
-   unreachable. So `224.0.0.251` must appear in some peer's `allowed_ips`, and
+   unreachable. So `224.0.0.251` must appear in some peer's `allowed_ips` — which
+   **replaces** that peer's addresses rather than extending them (upstream
+   `config.sh` is an if/else), so the peer's own `/32` must be listed alongside it
+   or the peer loses the tunnel entirely — and
    since a prefix maps to exactly one peer, only that peer receives
    announcements. This is a property of WireGuard, not of avahi; no amount of
    configuration fixes it. It is why the relay, not mDNS, is load-bearing.
@@ -117,6 +120,28 @@ WG client → wg0:<port> → socat → LAN → <device>:<port>
    container is **not** blind to LAN mDNS — an earlier assumption here was wrong.
    That makes auto-discovering the device a plausible future step. It does not
    rescue reflection: finding 1–4 are about *routing*, not visibility.
+
+## Settled on the real hardware (HAOS, add-on v1.2.1)
+The startup diagnostics answered the two questions that could not be answered
+off-box, and they change the recommended data path:
+
+- **`net.ipv4.ip_forward` is `1`** in the add-on container, while `/proc/sys` is
+  read-only. Forwarding is inherited from the host at netns creation, and Docker
+  enables it there, so it was already on — it simply cannot be *changed* from
+  inside. Kernel routing wg0→LAN therefore works with the `NET_ADMIN` this add-on
+  already has: **no `full_access`, no privileged mode, no userspace proxy.** Note
+  the earlier claim in this file that "a fresh container netns defaults
+  ip_forward=0" was inherited host state, not a kernel default.
+- **LAN mDNS does reach the container** (1138 bytes in a 10s listen) courtesy of
+  Supervisor's `hassio_multicast` plugin. The gateway can see LAN devices
+  announce themselves; only the wg0 leg needs building.
+
+With routing available, the *preferred* design for a device like a Chromecast is
+to let clients reach its REAL address (route `192.168.178.0/24` into the tunnel;
+the add-on's `post_up` already masquerades out eth0) and relay mDNS through
+unchanged. `lan_expose` — rewritten records plus socat — remains the fallback for
+hosts where forwarding is off, and is the only option for arbitrary ports; it
+cannot carry Cast tab mirroring, whose UDP port is ephemeral.
 
 ## Consequences to accept
 - **Unicast works for every peer, always.** Any client can reach the device at
