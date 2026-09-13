@@ -114,6 +114,41 @@ check "avahi took wg0"                 'grep -q "New relevant interface wg0.IPv4
 check "cast service established"       'grep -q "Service \"Woonkamer TV\" .* successfully established" /tmp/real.log'
 check "no phantom ssh advertisement"   '! grep -q "ssh.service" /tmp/real.log'
 
+echo "== I7. device mode: avahi really publishes the DEVICE's A record =="
+pkill avahi-daemon 2>/dev/null; sleep 0.5
+cat > /tmp/opts2.json <<'X'
+{"lan_expose":[{"name":"Woonkamer TV","host":"192.0.2.20","ports":["8008","8009"],
+  "mdns_type":"_googlecast._tcp","mdns_port":8009,"mdns_address":"device"}]}
+X
+( bashio::log.info(){ echo "[info] $*"; }
+  bashio::log.warning(){ echo "[warn] $*"; }
+  bashio::addon.config(){ cat /tmp/opts2.json; }
+  source /etc/services.d/mdns/run ) > /tmp/dev.log 2>&1 &
+# Two waits are needed. The TEST-NET host is unroutable, so the eureka_info probe
+# burns its full 3s timeout before avahi even starts; and avahi must then PROBE
+# the static hostname for conflicts before it will answer for it, which happens
+# AFTER "Server startup complete". Wait for the service to be established.
+for _ in $(seq 1 25); do
+  grep -q "successfully established" /tmp/dev.log 2>/dev/null && break
+  sleep 1
+done
+sleep 1
+echo "  --- generated service file ---"; sed -n 1,12p /etc/avahi/services/lan-expose-0.service | sed 's/^/  | /'
+echo "  --- /etc/avahi/hosts ---"; sed 's/^/  | /' /etc/avahi/hosts
+check "hosts maps device to slug"  'grep -q "^192.0.2.20 woonkamer-tv.local$" /etc/avahi/hosts'
+check "SRV targets the device"     'grep -q "<host-name>woonkamer-tv.local</host-name>" /etc/avahi/services/lan-expose-0.service'
+
+# Ask the running avahi for that A record over unicast mDNS. If it answers with
+# 192.0.2.20 (c0 00 02 14) then /etc/avahi/hosts really is being published and
+# clients will be sent straight to the device. The address is RFC 5737 TEST-NET-1
+# so this test can never reach a real device on whatever LAN it runs on.
+q=$(printf '\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x0cwoonkamer-tv\x05local\x00\x00\x01\x00\x01' \
+    | timeout 4 socat -t 3 - UDP4:172.27.66.1:5353 2>/dev/null | xxd -p | tr -d "\n")
+echo "  query response: ${q:-<none>}"
+check "avahi answers the query"    '[ -n "$q" ]'
+check "answer carries 192.0.2.20"   '[[ "$q" == *c0000214* ]]'
+pkill avahi-daemon 2>/dev/null
+
 echo
 echo "$pass passed, $fail failed"
 [ "$fail" -eq 0 ]

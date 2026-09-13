@@ -86,4 +86,34 @@ FAKE_MC_FAIL=1 out=$(FAKE_MC_FAIL=1 run_mdns)
 check "warns"                         '[[ "$out" == *"could not set the multicast flag"* ]]'
 check "still starts avahi"            '[[ "$out" == *"STUB avahi-daemon"* ]]'
 
+echo "== 10. mdns_address: device — advertise the device's own address =="
+OPTIONS_JSON='{"lan_expose":[{"name":"Woonkamer TV","host":"192.168.178.20","ports":["8008","8009"],"mdns_type":"_googlecast._tcp","mdns_port":8009,"mdns_address":"device"}]}'
+out=$(run_mdns)
+check "SRV points at the device host" 'svc | grep -q "<host-name>woonkamer-tv.local</host-name>"'
+check "port is the device port"       'svc | grep -q "<port>8009</port>"'
+check "publishes an A record for it"  'grep -q "^192.168.178.20 woonkamer-tv.local$" "$TESTROOT/etc/avahi/hosts"'
+check "log names device + mode"       '[[ "$out" == *"at 192.168.178.20 (woonkamer-tv.local):8009 [device]"* ]]'
+check "DTD-valid with host-name"      'dtd_ok'
+
+echo "== 11. gateway mode is unchanged and stays the default =="
+OPTIONS_JSON='{"lan_expose":[{"name":"Woonkamer TV","host":"192.168.178.20","ports":["8008","8009"],"mdns_type":"_googlecast._tcp","mdns_port":8009}]}'
+out=$(run_mdns)
+check "no host-name element"          '! svc | grep -q "host-name"'
+check "hosts file left empty"         '[[ ! -s "$TESTROOT/etc/avahi/hosts" ]]'
+check "log says gateway"              '[[ "$out" == *"[gateway]"* ]]'
+
+echo "== 12. port mapping follows the advertised address =="
+OPTIONS_JSON='{"lan_expose":[{"name":"TV","host":"192.168.178.20","ports":["9009:8009"],"mdns_type":"_googlecast._tcp","mdns_address":"device"}]}'
+run_mdns >/dev/null
+check "device mode advertises 8009"   'svc | grep -q "<port>8009</port>"'
+OPTIONS_JSON='{"lan_expose":[{"name":"TV","host":"192.168.178.20","ports":["9009:8009"],"mdns_type":"_googlecast._tcp"}]}'
+run_mdns >/dev/null
+check "gateway mode advertises 9009"  'svc | grep -q "<port>9009</port>"'
+
+echo "== 13. stale /etc/avahi/hosts entries are cleared =="
+OPTIONS_JSON='{"lan_expose":[]}'
+echo "10.0.0.9 ghost.local" > "$TESTROOT/etc/avahi/hosts"
+run_mdns >/dev/null
+check "hosts file emptied"            '[[ ! -s "$TESTROOT/etc/avahi/hosts" ]]'
+
 summary

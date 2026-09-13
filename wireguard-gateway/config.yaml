@@ -37,7 +37,7 @@
 # 192.168.x.x record, which no client can route to. See PROTOTYPE-NOTES.md.
 
 name: WireGuard Gateway
-version: "1.2.3"
+version: "1.3.0"
 slug: wireguard_gateway
 description: >-
   WireGuard (drop-in) + userspace TCP relays both ways: LAN clients reach a
@@ -101,7 +101,16 @@ schema:
   #          port as the first.
   #   mdns_type: omit to relay without advertising. `_googlecast._tcp` also gets
   #          cast TXT records, filled in from the device itself when it answers.
-  #   mdns_port: defaults to the LISTEN side of the first port.
+  #   mdns_port: defaults to the first port, LISTEN side in gateway mode and
+  #          DEVICE side in device mode.
+  #   mdns_address: who clients are pointed at.
+  #          gateway (default) — the SRV resolves to our wg0 address and the socat
+  #            relay carries it. Needs no routing, but only the listed ports work,
+  #            so it CANNOT carry Cast tab mirroring (ephemeral RTP port).
+  #          device — the SRV resolves to the device's real LAN address, which
+  #            clients reach directly. Needs the tunnel routed to the LAN (the
+  #            startup diagnostics say whether it is), and is what makes tab
+  #            mirroring work.
   lan_expose:
     - name: str
       host: str
@@ -109,6 +118,7 @@ schema:
         - str
       mdns_type: str?
       mdns_port: port?
+      mdns_address: list(gateway|device)?
   log_level: list(trace|debug|info|notice|warning|error|fatal)?
   server:
     host: str

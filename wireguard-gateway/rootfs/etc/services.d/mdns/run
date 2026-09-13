@@ -17,6 +17,7 @@
 # ==============================================================================
 declare options wg0_addr count
 declare services_dir='/etc/avahi/services'
+declare hosts_file='/etc/avahi/hosts'
 
 # Parse the options JSON with jq rather than bashio's indexed-path helpers: the
 # `key[i].field` accessors differ across base-image versions, plain jq does not.
@@ -27,6 +28,7 @@ count=$(jq '.lan_expose // [] | length' <<<"${options}")
 # path below: emptying `lan_expose` must retract what an earlier start published.
 mkdir -p "${services_dir}"
 rm -f "${services_dir}"/*.service
+: > "${hosts_file}"
 
 if [[ "${count}" -eq 0 ]]; then
     bashio::log.info "mDNS: no 'lan_expose' entries configured; nothing to advertise."
@@ -104,12 +106,28 @@ for ((i = 0; i < count; i++)); do
     name=$(jq -r '.name // ""' <<<"${entry}")
     host=$(jq -r '.host // ""' <<<"${entry}")
     mdns_type=$(jq -r '.mdns_type // ""' <<<"${entry}")
-    # Advertise the first relayed port unless one is named explicitly. Ports may
-    # be "8009" or "9009:8009" (listen:device) — clients must be told the LISTEN
-    # side, which is what lan-relay binds on wg0.
-    mdns_port=$(jq -r 'if .mdns_port then (.mdns_port | tostring)
-                       elif ((.ports // []) | length) > 0 then (.ports[0] | tostring | split(":")[0])
-                       else "" end' <<<"${entry}")
+    # Where should clients be sent — this gateway, or the device itself?
+    #   gateway (default) : SRV resolves to our wg0 address; lan-relay carries the
+    #                       traffic. Works with no routing, but only for the ports
+    #                       listed above, so it CANNOT carry Cast tab mirroring,
+    #                       whose RTP port is ephemeral and chosen per session.
+    #   device            : SRV resolves to the device's real LAN address, which
+    #                       clients reach directly. Requires that the tunnel is
+    #                       routed to the LAN (see the startup diagnostics), and
+    #                       is what makes tab mirroring work.
+    mdns_address=$(jq -r '.mdns_address // "gateway"' <<<"${entry}")
+
+    # Follow the address: gateway mode advertises the LISTEN side of a mapping,
+    # device mode the DEVICE side. An explicit mdns_port always wins.
+    if [[ "${mdns_address}" == "device" ]]; then
+        mdns_port=$(jq -r 'if .mdns_port then (.mdns_port | tostring)
+                           elif ((.ports // []) | length) > 0 then (.ports[0] | tostring | split(":")[-1])
+                           else "" end' <<<"${entry}")
+    else
+        mdns_port=$(jq -r 'if .mdns_port then (.mdns_port | tostring)
+                           elif ((.ports // []) | length) > 0 then (.ports[0] | tostring | split(":")[0])
+                           else "" end' <<<"${entry}")
+    fi
 
     if [[ -z "${mdns_type}" ]]; then
         bashio::log.info "mDNS: '${name}' sets no mdns_type; relayed but not advertised."
@@ -126,7 +144,22 @@ for ((i = 0; i < count; i++)); do
         txt=$(cast_txt_records "${host}" "${name}")
     fi
 
-    # No <host-name>: resolves to this gateway on wg0, which lan-relay backs.
+    # In device mode publish an A record for the device itself and point the SRV
+    # at it. /etc/avahi/hosts exists for exactly this — avahi.hosts(5): "useful
+    # when publishing DNS-SD services on behalf of other hosts". In gateway mode
+    # <host-name> is omitted, so the SRV resolves to this gateway's own wg0
+    # address, which lan-relay backs.
+    host_element=''
+    advertised="${wg0_addr}"
+    if [[ "${mdns_address}" == "device" ]]; then
+        slug=$(printf '%s' "${name}" | tr '[:upper:]' '[:lower:]' \
+               | tr -c 'a-z0-9' '-' | sed -e 's/-\+/-/g' -e 's/^-//' -e 's/-$//')
+        [[ -n "${slug}" ]] || slug="lan-expose-${i}"
+        printf '%s %s.local\n' "${host}" "${slug}" >> "${hosts_file}"
+        host_element="    <host-name>$(xml_escape "${slug}.local")</host-name>"$'\n'
+        advertised="${host} (${slug}.local)"
+    fi
+
     cat > "${services_dir}/lan-expose-${i}.service" <<EOF
 <?xml version="1.0" standalone='no'?>
 <!DOCTYPE service-group SYSTEM "avahi-service.dtd">
@@ -134,12 +167,12 @@ for ((i = 0; i < count; i++)); do
   <name replace-wildcards="no">$(xml_escape "${name}")</name>
   <service>
     <type>$(xml_escape "${mdns_type}")</type>
-    <port>${mdns_port}</port>
+${host_element}    <port>${mdns_port}</port>
 ${txt}  </service>
 </service-group>
 EOF
 
-    bashio::log.info "mDNS: advertising '${name}' as ${mdns_type} at ${wg0_addr}:${mdns_port} (device ${host})"
+    bashio::log.info "mDNS: advertising '${name}' as ${mdns_type} at ${advertised}:${mdns_port} [${mdns_address}]"
 done
 
 # --no-chroot: /etc/avahi is not staged for a chroot in this image.

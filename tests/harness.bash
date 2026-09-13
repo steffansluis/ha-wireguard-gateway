@@ -60,7 +60,8 @@ run_mdns() {
   # bashio runs services with pipefail; without it a whole class of bug
   # (a failing pipeline whose `|| fallback` appends a second line) is invisible.
   ( set +e; set -o pipefail
-    source <(sed "s#^declare services_dir=.*#declare services_dir='$TESTROOT/etc/avahi/services'#" \
+    source <(sed -e "s#^declare services_dir=.*#declare services_dir='$TESTROOT/etc/avahi/services'#" \
+                 -e "s#^declare hosts_file=.*#declare hosts_file='$TESTROOT/etc/avahi/hosts'#" \
       "$REPO/wireguard-gateway/rootfs/etc/services.d/mdns/run")
   )
 }

@@ -84,7 +84,22 @@ lan_expose:
 - `mdns_type` — omit to relay without advertising. `_googlecast._tcp` also gets
   cast TXT records, filled in from the device itself (via its `eureka_info`
   endpoint) when it answers, and from `name` when it does not.
-- `mdns_port` — defaults to the *listen* side of the first port.
+- `mdns_port` — defaults to the first port: the *listen* side in gateway mode,
+  the *device* side in device mode.
+- `mdns_address` — **who clients are pointed at**, and the setting that decides
+  whether Cast tab mirroring can work:
+  - `gateway` (default) — the SRV record resolves to this add-on's `wg0` address
+    and the socat relay carries the traffic. Needs no routing, but only the
+    listed ports exist, so it **cannot carry tab mirroring**: Chrome sends RTP to
+    an ephemeral port *at the address it connected to*, nothing is listening
+    there, and the Chromecast drops the session after a few seconds of black
+    screen.
+  - `device` — the SRV record resolves to the device's real LAN address (via an
+    `/etc/avahi/hosts` entry, which avahi.hosts(5) provides precisely for
+    "publishing DNS-SD services on behalf of other hosts"). Clients connect
+    directly, so the ephemeral RTP port has a path and **tab mirroring works**.
+    Requires the tunnel to be routed to the LAN — the startup diagnostics say
+    whether it is, and the client needs the LAN subnet in its `AllowedIPs`.
 
 No new published port is needed: these listeners bind the **wg0 address only**,
 so they are reachable from inside the tunnel and never from the Docker bridge.
@@ -135,6 +150,12 @@ Four things must all hold on a WireGuard client, and three of them fail
 Bisect with `tcpdump -ni <wg iface> udp port 5353` while running `avahi-browse`:
 no outbound query means 2 or 3; a query but no answer means 1; an answer that
 `avahi-browse` never shows means 4.
+
+**Tab mirroring needs `mdns_address: device`.** In gateway mode Chrome reaches
+the receiver through the relay, launches the mirroring app, then streams RTP to a
+port the relay knows nothing about — a black screen that dies in 5–10s. Pointing
+clients at the real address fixes it, because then every flow, control and media
+alike, goes the same routed way.
 
 **Casting *local* media cannot work.** YouTube, Spotify and Netflix are fine —
 the Chromecast fetches those streams from the internet itself and the client only
