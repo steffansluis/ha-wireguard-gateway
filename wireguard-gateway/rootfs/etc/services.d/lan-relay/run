@@ -1,0 +1,102 @@
+#!/command/with-contenv bashio
+# ==============================================================================
+# WireGuard Gateway — tunnel→LAN userspace TCP relay.
+#
+# ADDED service, the mirror image of `relay` (which carries LAN→tunnel). Accepts
+# on the gateway's wg0 address and originates a NEW connection to a device on the
+# home LAN, so WireGuard clients reach e.g. a Chromecast WITHOUT a route to the
+# LAN and WITHOUT kernel forwarding — which is unavailable on HAOS (read-only
+# /proc/sys; see PROTOTYPE-NOTES.md).
+#
+#   WG client → wg0:<listen> → socat → LAN → <host>:<device port>
+#
+# This is the half that makes the mDNS records published by the `mdns` service
+# true: those advertise THIS gateway's wg0 address, and these listeners are what
+# is actually there. Discovery and reachability stay in agreement.
+#
+# Listeners bind the wg0 address SPECIFICALLY, never 0.0.0.0 — the Docker bridge
+# side must not become an unauthenticated path to LAN devices.
+# ==============================================================================
+declare options wg0_addr count
+declare -a pids=()
+
+options=$(bashio::addon.config)
+count=$(jq '.lan_expose // [] | length' <<<"${options}")
+
+if [[ "${count}" -eq 0 ]]; then
+    bashio::log.info "LAN relay: no 'lan_expose' entries configured; nothing to relay."
+    # Exiting would make s6 restart-loop this service; idle instead.
+    exec sleep infinity
+fi
+
+bashio::log.info "LAN relay: waiting for wg0 to come up..."
+while ! ip link show wg0 >/dev/null 2>&1; do
+    sleep 2
+done
+
+while :; do
+    wg0_addr=$(ip -4 -oneline addr show dev wg0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+    [[ -n "${wg0_addr}" ]] && break
+    sleep 2
+done
+
+# s6 sends SIGTERM to this script; make sure the socat children go with it.
+cleanup() {
+    [[ ${#pids[@]} -gt 0 ]] && kill "${pids[@]}" 2>/dev/null
+    return 0
+}
+trap cleanup EXIT TERM INT
+
+declare -A claimed=()
+for ((i = 0; i < count; i++)); do
+    entry=$(jq -c ".lan_expose[${i}]" <<<"${options}")
+    name=$(jq -r '.name // ""' <<<"${entry}")
+    host=$(jq -r '.host // ""' <<<"${entry}")
+
+    if [[ -z "${host}" ]]; then
+        bashio::log.warning "LAN relay: '${name}' has no host; skipping."
+        continue
+    fi
+
+    while read -r mapping; do
+        [[ -z "${mapping}" ]] && continue
+        # "8009" → listen 8009, device 8009.  "9009:8009" → listen 9009, device 8009.
+        listen_port="${mapping%%:*}"
+        device_port="${mapping##*:}"
+
+        if [[ ! "${listen_port}" =~ ^[0-9]+$ || ! "${device_port}" =~ ^[0-9]+$ ]]; then
+            bashio::log.warning "LAN relay: '${name}' has an invalid port mapping '${mapping}'; skipping."
+            continue
+        fi
+
+        # One listener per port. A second device on the same port needs an
+        # explicit "listen:device" mapping, or it would silently lose the race.
+        if [[ -n "${claimed[${listen_port}]:-}" ]]; then
+            bashio::log.warning \
+                "LAN relay: port ${listen_port} is already relayed to ${claimed[${listen_port}]}; '${name}' must use a \"listen:device\" mapping (e.g. \"1${listen_port}:${device_port}\"). Skipping."
+            continue
+        fi
+        claimed[${listen_port}]="${host}:${device_port}"
+
+        bashio::log.info "LAN relay: ${wg0_addr}:${listen_port} → ${host}:${device_port} (${name})"
+
+        # Keep each listener up independently; socat exits if the bind is lost.
+        (
+            while :; do
+                socat -d \
+                    "TCP-LISTEN:${listen_port},bind=${wg0_addr},fork,reuseaddr" \
+                    "TCP:${host}:${device_port}" || true
+                bashio::log.warning "LAN relay: listener on ${listen_port} stopped; restarting in 5s."
+                sleep 5
+            done
+        ) &
+        pids+=("$!")
+    done < <(jq -r '.ports[]? | tostring' <<<"${entry}")
+done
+
+if [[ ${#pids[@]} -eq 0 ]]; then
+    bashio::log.warning "LAN relay: no usable ports configured; idling."
+    exec sleep infinity
+fi
+
+wait

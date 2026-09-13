@@ -1,0 +1,148 @@
+#!/command/with-contenv bashio
+# ==============================================================================
+# WireGuard Gateway — mDNS advertising for LAN devices, on wg0.
+#
+# ADDED service (upstream's wireguard + api + status are untouched). Publishes
+# each `lan_expose` entry that sets `mdns_type` as an mDNS service ON THE TUNNEL,
+# so WireGuard clients DISCOVER it the way they would on the home LAN.
+#
+# The advertised address is THIS gateway's wg0 address, NOT the device's LAN
+# address — a client has no route to 192.168.x.x, so advertising the real record
+# (what a plain avahi reflector does) would point clients at an unreachable host.
+# The sibling `lan-relay` service makes the advertised address real by relaying
+# the same ports through to the device. See PROTOTYPE-NOTES.md.
+#
+# Omitting <host-name> in a service file makes avahi resolve it to its own host,
+# whose A record on wg0 is the tunnel address — exactly what we want.
+# ==============================================================================
+declare options wg0_addr count
+declare services_dir='/etc/avahi/services'
+
+# Parse the options JSON with jq rather than bashio's indexed-path helpers: the
+# `key[i].field` accessors differ across base-image versions, plain jq does not.
+options=$(bashio::addon.config)
+count=$(jq '.lan_expose // [] | length' <<<"${options}")
+
+# Clear previously generated files FIRST, so this also runs on the early-exit
+# path below: emptying `lan_expose` must retract what an earlier start published.
+mkdir -p "${services_dir}"
+rm -f "${services_dir}"/*.service
+
+if [[ "${count}" -eq 0 ]]; then
+    bashio::log.info "mDNS: no 'lan_expose' entries configured; nothing to advertise."
+    # Exiting would make s6 restart-loop this service; idle instead.
+    exec sleep infinity
+fi
+
+# ------------------------------------------------------------------------------
+# Wait for the tunnel. wireguard is a sibling s6 service and may still be coming
+# up; avahi must not start before wg0 has an address to advertise.
+# ------------------------------------------------------------------------------
+bashio::log.info "mDNS: waiting for wg0 to come up..."
+while ! ip link show wg0 >/dev/null 2>&1; do
+    sleep 2
+done
+
+while :; do
+    wg0_addr=$(ip -4 -oneline addr show dev wg0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n1)
+    [[ -n "${wg0_addr}" ]] && break
+    sleep 2
+done
+
+# WireGuard creates wg0 without IFF_MULTICAST (device.c: IFF_POINTOPOINT|IFF_NOARP).
+# Setting it is what lets the kernel send 224.0.0.251 out of this interface at all.
+# Non-fatal: unicast mDNS queries from clients are answered either way, and
+# `lan-relay` does not depend on it.
+if ip link set dev wg0 multicast on 2>/dev/null; then
+    bashio::log.info "mDNS: enabled the multicast flag on wg0."
+else
+    bashio::log.warning "mDNS: could not set the multicast flag on wg0; multicast announcements may not leave the interface."
+fi
+
+# ------------------------------------------------------------------------------
+# Generate one avahi service file per exposed device that asked for mDNS.
+# Regenerated every start so removed/edited entries never linger.
+# ------------------------------------------------------------------------------
+# XML-escape a value for use in element text.
+xml_escape() {
+    printf '%s' "${1}" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'
+}
+
+# Cast clients only list a device whose TXT record carries a plausible `id` and
+# `fn`. Ask the device for its own details (unauthenticated endpoint) and fall
+# back to configured values when it is offline or declines to answer.
+cast_txt_records() {
+    local host="${1}" name="${2}"
+    local info='' friendly='' model='' uuid='' id=''
+
+    info=$(curl -sf --max-time 3 "http://${host}:8008/setup/eureka_info?options=detail" 2>/dev/null || true)
+    if [[ -n "${info}" ]]; then
+        friendly=$(jq -r '.name // empty' <<<"${info}" 2>/dev/null || true)
+        model=$(jq -r '.model_name // empty' <<<"${info}" 2>/dev/null || true)
+        uuid=$(jq -r '.ssdp_udn // empty' <<<"${info}" 2>/dev/null || true)
+    fi
+
+    [[ -n "${friendly}" ]] || friendly="${name}"
+    [[ -n "${model}" ]] || model="Chromecast"
+    # Cast clients expect a 32-hex-character id; derive a stable one if unknown.
+    id="${uuid//-/}"
+    [[ -n "${id}" ]] || id=$(printf '%s' "${host}" | md5sum | cut -c1-32)
+
+    printf '    <txt-record>%s</txt-record>\n' \
+        "id=$(xml_escape "${id}")" \
+        "fn=$(xml_escape "${friendly}")" \
+        "md=$(xml_escape "${model}")" \
+        "ca=4101" \
+        "st=0" \
+        "rs=" \
+        "ve=05" \
+        "ic=/setup/icon.png"
+}
+
+for ((i = 0; i < count; i++)); do
+    entry=$(jq -c ".lan_expose[${i}]" <<<"${options}")
+    name=$(jq -r '.name // ""' <<<"${entry}")
+    host=$(jq -r '.host // ""' <<<"${entry}")
+    mdns_type=$(jq -r '.mdns_type // ""' <<<"${entry}")
+    # Advertise the first relayed port unless one is named explicitly. Ports may
+    # be "8009" or "9009:8009" (listen:device) — clients must be told the LISTEN
+    # side, which is what lan-relay binds on wg0.
+    mdns_port=$(jq -r 'if .mdns_port then (.mdns_port | tostring)
+                       elif ((.ports // []) | length) > 0 then (.ports[0] | tostring | split(":")[0])
+                       else "" end' <<<"${entry}")
+
+    if [[ -z "${mdns_type}" ]]; then
+        bashio::log.info "mDNS: '${name}' sets no mdns_type; relayed but not advertised."
+        continue
+    fi
+
+    if [[ ! "${mdns_port}" =~ ^[0-9]+$ ]]; then
+        bashio::log.warning "mDNS: '${name}' has no usable mdns_port or ports; skipping."
+        continue
+    fi
+
+    txt=''
+    if [[ "${mdns_type}" == "_googlecast._tcp" ]]; then
+        txt=$(cast_txt_records "${host}" "${name}")
+    fi
+
+    # No <host-name>: resolves to this gateway on wg0, which lan-relay backs.
+    cat > "${services_dir}/lan-expose-${i}.service" <<EOF
+<?xml version="1.0" standalone='no'?>
+<!DOCTYPE service-group SYSTEM "avahi-service.dtd">
+<service-group>
+  <name replace-wildcards="no">$(xml_escape "${name}")</name>
+  <service>
+    <type>$(xml_escape "${mdns_type}")</type>
+    <port>${mdns_port}</port>
+${txt}  </service>
+</service-group>
+EOF
+
+    bashio::log.info "mDNS: advertising '${name}' as ${mdns_type} at ${wg0_addr}:${mdns_port} (device ${host})"
+done
+
+# --no-chroot: /etc/avahi is not staged for a chroot in this image.
+# --no-drop-root: this container has no writable state dir for the avahi user.
+bashio::log.info "mDNS: starting avahi-daemon on wg0 (${wg0_addr})"
+exec avahi-daemon --no-chroot --no-drop-root -f /etc/avahi/avahi-daemon.conf

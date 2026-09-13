@@ -59,3 +59,77 @@ LAN client → HA box:443 →[publish]→ container:443 → socat → wg0 → re
 - **DNS:** point your LAN resolver so the hostname the far-side proxy expects
   resolves to the HA box's LAN IP — then LAN clients reach it by name with no
   per-device config.
+
+---
+
+# The other direction: exposing a LAN device (e.g. a Chromecast) to clients
+
+Goal: a Chromecast sitting on the HA box's LAN should be usable from WireGuard
+clients — a laptop on the VPN, a phone away from home.
+
+## Why a plain Avahi *reflector* is the wrong tool
+`avahi-daemon` with `enable-reflector=yes` repeats mDNS between interfaces
+**verbatim**, and verbatim is exactly the problem: it republishes the
+Chromecast's REAL record — `A 192.168.1.50` — onto `wg0`. A WireGuard client has
+no route to the home LAN, and this add-on cannot forward packets into it (the
+same read-only `/proc/sys` wall as above). Clients would discover a device and
+then fail to open a socket to it. Reflection is only correct when both sides are
+routable to each other; here they are not.
+
+What works instead is a **rewritten** record. Avahi advertises the service on
+`wg0` with no `<host-name>`, so it resolves to the gateway's own tunnel address,
+and a `socat` listener on that address carries the connection to the device.
+Discovery and reachability then agree: the address clients are handed is the
+address that actually answers.
+
+```
+WG client → wg0:<port> → socat → LAN → <device>:<port>
+              ↑ advertised over mDNS on wg0 by avahi
+```
+
+## Findings worth not re-deriving (all asserted in `tests/`)
+1. **`wg0` is `<POINTOPOINT,NOARP>` — there is no `MULTICAST` flag.** Kernel
+   `drivers/net/wireguard/device.c`: `dev->flags = IFF_POINTOPOINT | IFF_NOARP`.
+2. **Avahi will still use it, but only with `allow-point-to-point=yes`.**
+   `avahi-core/iface-linux.c` accepts an interface that is
+   `LOOPBACK || MULTICAST || (POINTOPOINT && allow_point_to_point)`. Without the
+   option avahi does **not** error — it starts up normally and *silently skips*
+   `wg0`, which is a miserable thing to debug. Both halves are asserted.
+3. **`ip link set wg0 multicast on` works**, and is what lets the kernel send to
+   `224.0.0.251` out of the interface at all.
+4. **Multicast over WireGuard reaches at most ONE peer.** `wg_xmit` resolves the
+   destination via `wg_allowedips_lookup_dst` — a longest-prefix match to a
+   *single* peer; with no match the packet is dropped `-ENOKEY` plus an ICMP
+   unreachable. So `224.0.0.251` must appear in some peer's `allowed_ips`, and
+   since a prefix maps to exactly one peer, only that peer receives
+   announcements. This is a property of WireGuard, not of avahi; no amount of
+   configuration fixes it. It is why the relay, not mDNS, is load-bearing.
+5. **`rlimit-fsize=0` in `avahi-daemon.conf` is fatal.** Avahi writes
+   `/run/avahi-daemon/pid` at startup and dies with SIGXFSZ (`File size limit
+   exceeded`, core dumped) before reaching the tunnel. Upstream ships the whole
+   `[rlimits]` block commented out; so do we.
+6. **The Alpine `avahi` package ships `ssh.service` + `sftp-ssh.service`.** Left
+   alone, the add-on advertises a phantom SSH server to every VPN client. Removed
+   at build time, and the directory is cleared again at runtime.
+7. **HAOS *does* repeat LAN mDNS onto the Docker bridge.** The Supervisor's
+   `hassio_multicast` plugin runs `mdns-repeater` host-networked with NET_ADMIN
+   (`supervisor/docker/multicast.py`: `network_mode="host"`), so an add-on
+   container is **not** blind to LAN mDNS — an earlier assumption here was wrong.
+   That makes auto-discovering the device a plausible future step. It does not
+   rescue reflection: finding 1–4 are about *routing*, not visibility.
+
+## Consequences to accept
+- **Unicast works for every peer, always.** Any client can reach the device at
+  `<gateway wg0 address>:<port>`. This is the reliable path, and anything that
+  takes an explicit host (HA's own Cast integration, `catt -d`, pychromecast)
+  works over it immediately.
+- **mDNS discovery is best-effort.** Reliable for the one peer whose
+  `allowed_ips` claims `224.0.0.251/32`; opportunistic for the rest, since avahi
+  answers a unicast (QU-bit) query from any peer. Linux clients also need
+  `ip link set <wg iface> multicast on`. Android cannot set that flag, so expect
+  the phone to use an explicit address rather than Home-app discovery.
+- **Casting *local* media cannot work, by construction.** YouTube/Spotify/Netflix
+  are fine: the Chromecast fetches the stream from the internet itself and the
+  client only needs the control channel. Casting a local file or a browser tab
+  makes the Chromecast connect **back** to the client, and it has no route into
+  the tunnel.

@@ -23,13 +23,26 @@
 # the far side), which can route by SNI/Host exactly as for a tunnel-native client.
 #
 #   LAN client → HA box:443 →[publish]→ container:443 → socat → wg0 → relay_target
+#
+# THE OTHER DIRECTION (`lan_expose`): make a device on the HOME LAN — e.g. a
+# Chromecast — usable by WireGuard clients, which have no route to the LAN.
+# avahi advertises it on wg0 so clients DISCOVER it, and a socat listener on the
+# wg0 address carries the traffic to the device:
+#
+#   WG client → wg0:<port> → socat → LAN → <device>:<port>
+#                 ↑ advertised over mDNS on wg0 by avahi
+#
+# The advertised address is deliberately THIS gateway's wg0 address, not the
+# device's LAN address: a plain avahi *reflector* would republish the real
+# 192.168.x.x record, which no client can route to. See PROTOTYPE-NOTES.md.
 
 name: WireGuard Gateway
-version: "1.0.0"
+version: "1.1.0"
 slug: wireguard_gateway
 description: >-
-  WireGuard (drop-in) + a userspace TCP relay, so LAN clients reach a service on
-  the tunnel without joining the VPN (HA-box port → tunnel → relay_target).
+  WireGuard (drop-in) + userspace TCP relays both ways: LAN clients reach a
+  service on the tunnel without joining the VPN, and WireGuard clients reach
+  (and discover, via mDNS) a device on the home LAN such as a Chromecast.
 arch:
   - aarch64
   - amd64
@@ -58,8 +71,17 @@ map:
 # `relay_target` (host:port reached THROUGH the tunnel) is the only added option;
 # everything below mirrors upstream so a stock config pastes in unchanged. The
 # default is a placeholder — set it to your tunnel-side service.
+# `lan_expose` needs NO new published port: its listeners live on the wg0 address
+# and are reachable only from inside the tunnel, never from the Docker bridge.
 options:
   relay_target: 10.0.0.1:443
+  # Empty = feature off. Example (a Chromecast at a DHCP-reserved address):
+  #   lan_expose:
+  #     - name: Woonkamer TV
+  #       host: 192.168.1.50
+  #       ports: ["8008", "8009"]
+  #       mdns_type: _googlecast._tcp
+  lan_expose: []
   server:
     host: myautomatedhome.duckdns.org
     addresses:
@@ -73,6 +95,20 @@ options:
       client_allowed_ips: []
 schema:
   relay_target: str
+  # One entry per LAN device to expose to WireGuard clients.
+  #   ports: "8009" relays wg0:8009 → device:8009; "9009:8009" listens on 9009
+  #          instead, which is how you expose a SECOND device that uses the same
+  #          port as the first.
+  #   mdns_type: omit to relay without advertising. `_googlecast._tcp` also gets
+  #          cast TXT records, filled in from the device itself when it answers.
+  #   mdns_port: defaults to the LISTEN side of the first port.
+  lan_expose:
+    - name: str
+      host: str
+      ports:
+        - str
+      mdns_type: str?
+      mdns_port: port?
   log_level: list(trace|debug|info|notice|warning|error|fatal)?
   server:
     host: str

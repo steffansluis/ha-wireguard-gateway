@@ -9,6 +9,14 @@ port — **without joining the VPN**, and with **no extra hardware**.
 LAN client → HA box:443 →[publish]→ container:443 → socat → wg0 → relay_target
 ```
 
+…and, in the other direction, so WireGuard clients reach **and discover** a
+device on the home LAN (a Chromecast) that they have no route to:
+
+```
+WG client → wg0:8009 → socat → LAN → 192.168.1.50:8009
+              ↑ advertised over mDNS on wg0 by avahi
+```
+
 `relay_target` is any `host:port` reachable through the tunnel — e.g. an HTTPS
 reverse proxy on a remote network behind one of your peers. Because the relay is
 a transparent TCP pipe, TLS/SNI passes through, so an SNI/Host-routing proxy on
@@ -51,6 +59,63 @@ DHCP-advertised DNS) so the hostname your far-side proxy expects resolves to the
 **HA box's LAN IP**. LAN clients then hit the HA box on the published port and the
 relay carries the connection through the tunnel — no per-device VPN.
 
+## Exposing a LAN device (e.g. a Chromecast) to WireGuard clients
+The reverse direction: make something on your **home LAN** usable from the
+tunnel. WireGuard clients have no route to your LAN and this add-on cannot
+forward into it, so the add-on does two things instead — it **advertises** the
+device on `wg0` over mDNS, and **relays** its ports from the tunnel address.
+
+```
+WG client → wg0:8009 → socat → LAN → 192.168.1.50:8009
+              ↑ advertised over mDNS on wg0 by avahi
+```
+
+```yaml
+lan_expose:
+  - name: Woonkamer TV
+    host: 192.168.1.50        # give the Chromecast a DHCP reservation
+    ports: ["8008", "8009"]
+    mdns_type: _googlecast._tcp
+```
+
+- `ports` — `"8009"` relays `wg0:8009` → `device:8009`. Use `"9009:8009"` to
+  listen on a different port, which is how you expose a **second** device that
+  uses the same port as the first.
+- `mdns_type` — omit to relay without advertising. `_googlecast._tcp` also gets
+  cast TXT records, filled in from the device itself (via its `eureka_info`
+  endpoint) when it answers, and from `name` when it does not.
+- `mdns_port` — defaults to the *listen* side of the first port.
+
+No new published port is needed: these listeners bind the **wg0 address only**,
+so they are reachable from inside the tunnel and never from the Docker bridge.
+
+### What to expect (please read — the mDNS half has real limits)
+**Reaching the device works for every peer.** Any client can talk to
+`<server address>:8009` — e.g. `172.27.66.1:8009` with the default addressing.
+Anything that accepts an explicit host works immediately: Home Assistant's own
+Cast integration, `catt -d 172.27.66.1`, pychromecast.
+
+**Discovery is best-effort, because multicast over WireGuard reaches at most one
+peer.** `wg_xmit` matches a destination to exactly one peer, so `224.0.0.251`
+can only ever be delivered to whichever peer claims it:
+
+- Add `224.0.0.251/32` to that peer's `allowed_ips` here **and** to the client's
+  `AllowedIPs`, or announcements are dropped with `-ENOKEY`.
+- On a Linux client also run `ip link set <wg iface> multicast on` — WireGuard
+  interfaces have no `MULTICAST` flag by default.
+- Other peers can still discover the device opportunistically, since avahi
+  answers a unicast (QU) query from any of them.
+- **Android cannot set the multicast flag**, so on a phone expect to use an
+  explicit address rather than Google Home app discovery.
+
+**Casting *local* media cannot work.** YouTube, Spotify and Netflix are fine —
+the Chromecast fetches those streams from the internet itself and the client only
+drives the control channel. Casting a local file or a browser tab makes the
+Chromecast connect **back** to your client, and it has no route into the tunnel.
+
+`PROTOTYPE-NOTES.md` has the verified details and why a plain avahi *reflector*
+is the wrong tool here.
+
 ## Adding more relayed ports
 Declare the port in `config.yaml` (`ports:` + `ports_description:`) and add a
 second s6 service under `rootfs/etc/services.d/` running another `socat` line to
@@ -60,10 +125,10 @@ the target. Rebuild.
 Bump the tags in `build.yaml` (and `Dockerfile`'s `BUILD_FROM` default) to a newer
 upstream `ghcr.io/hassio-addons/wireguard/<arch>` tag, then re-run the build.
 
-> ⚠️ **s6 layout caveat:** this relay service uses **s6-overlay v2**
-> (`etc/services.d/relay/run`), matching the `0.13.0` base. If a future upstream
-> tag migrates to **s6-overlay v3** (`etc/s6-overlay/s6-rc.d/`), the v2 service is
-> silently ignored — port the `relay` service to the v3 layout when you bump.
+> ⚠️ **s6 layout caveat:** the three added services use **s6-overlay v2**
+> (`etc/services.d/{relay,lan-relay,mdns}/run`), matching the `0.13.0` base. If a
+> future upstream tag migrates to **s6-overlay v3** (`etc/s6-overlay/s6-rc.d/`),
+> v2 services are **silently ignored** — port all three when you bump.
 
 ## License
 MIT — derivative of the Home Assistant Community WireGuard add-on; the upstream
