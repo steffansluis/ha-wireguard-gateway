@@ -112,6 +112,30 @@ can only ever be delivered to whichever peer claims it:
 - **Android cannot set the multicast flag**, so on a phone expect to use an
   explicit address rather than Google Home app discovery.
 
+### Client-side checklist — this is where discovery actually dies
+Four things must all hold on a WireGuard client, and three of them fail
+**silently**, which is what makes this so tedious to debug:
+
+1. `224.0.0.251/32` in the client's `AllowedIPs`, **and** in that peer's
+   `allowed_ips` on the server — listed alongside the peer's own `/32`, since
+   `allowed_ips` replaces rather than extends.
+2. The multicast flag on the client's interface. WireGuard devices are created
+   `<POINTOPOINT,NOARP>` with no `MULTICAST`:
+   `PostUp = ip link set %i multicast on || true`
+3. `allow-point-to-point=yes` in the client's `/etc/avahi/avahi-daemon.conf`,
+   and restart avahi *after* the flag is set — it judges an interface when it
+   first sees it, and skips unsuitable ones without a word.
+4. The client's firewall must accept inbound mDNS on the tunnel. **On Qubes OS
+   this is the one that gets you**: an AppVM runs a default-drop input chain, and
+   a multicast mDNS answer is neither `established` (it matches no conntrack
+   entry) nor ICMP, so it is dropped — *after* `tcpdump` has already shown it to
+   you. `nft add rule ip qubes custom-input iifname "wg0" udp dport 5353 accept`
+   (use `iifname`, not `iif`, so it survives being set before `wg0` exists).
+
+Bisect with `tcpdump -ni <wg iface> udp port 5353` while running `avahi-browse`:
+no outbound query means 2 or 3; a query but no answer means 1; an answer that
+`avahi-browse` never shows means 4.
+
 **Casting *local* media cannot work.** YouTube, Spotify and Netflix are fine —
 the Chromecast fetches those streams from the internet itself and the client only
 drives the control channel. Casting a local file or a browser tab makes the
