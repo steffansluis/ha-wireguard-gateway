@@ -57,7 +57,9 @@ bashio::addon.config() { printf '%s' "$OPTIONS_JSON"; }
 # Source the mdns service with its services dir redirected into $TESTROOT. Runs
 # in a subshell so the script's final `exec` does not replace the test process.
 run_mdns() {
-  ( set +e
+  # bashio runs services with pipefail; without it a whole class of bug
+  # (a failing pipeline whose `|| fallback` appends a second line) is invisible.
+  ( set +e; set -o pipefail
     source <(sed "s#^declare services_dir=.*#declare services_dir='$TESTROOT/etc/avahi/services'#" \
       "$REPO/wireguard-gateway/rootfs/etc/services.d/mdns/run")
   )
@@ -69,6 +71,7 @@ run_relay() {
   OPTIONS_JSON="$OPTIONS_JSON" FAKE_WG_UP="$FAKE_WG_UP" FAKE_WG_ADDR="$FAKE_WG_ADDR" \
   SOCAT_LOG="$SOCAT_LOG" PATH="$PATH" REPO="$REPO" \
   timeout 3 bash -c '
+    set -o pipefail
     bashio::log.info(){ echo "[info] $*"; }
     bashio::log.warning(){ echo "[warn] $*"; }
     bashio::addon.config(){ printf "%s" "$OPTIONS_JSON"; }

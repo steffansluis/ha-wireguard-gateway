@@ -25,6 +25,9 @@ echo "### unit: mdns"
 echo
 echo "### unit: lan-relay"
 ./unit_lan_relay.bash || rc=1
+echo
+echo "### unit: diagnostics"
+./unit_diagnostics.bash || rc=1
 
 [[ "${1:-}" == "unit" ]] && exit "$rc"
 

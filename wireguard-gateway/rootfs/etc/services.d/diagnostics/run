@@ -72,11 +72,16 @@ fi
 
 # --- is HA's multicast plugin delivering LAN mDNS to us? ----------------------
 bashio::log.info "Listening ${mdns_listen_secs}s for LAN mDNS on ${lan_if}..."
-mdns_bytes=$(timeout "${mdns_listen_secs}" socat -u \
+# bashio runs us with `pipefail`, and `timeout` killing socat is the NORMAL exit
+# here — so the failure must be swallowed INSIDE the pipeline, before `wc`. A
+# trailing `|| echo 0` instead appends a second line to the count, and the numeric
+# test below then dies with "syntax error in expression". tr keeps it a bare int.
+mdns_bytes=$( { timeout "${mdns_listen_secs}" socat -u \
     "UDP4-RECV:5353,ip-add-membership=224.0.0.251:${lan_if},reuseaddr" - 2>/dev/null \
-    | wc -c || echo 0)
+    || true; } | wc -c | tr -dc '0-9' )
+[[ -n "${mdns_bytes}" ]] || mdns_bytes=0
 
-if [[ "${mdns_bytes:-0}" -gt 0 ]]; then
+if [[ "${mdns_bytes}" -gt 0 ]]; then
     bashio::log.info "LAN mDNS reaching us   : YES (${mdns_bytes} bytes) — hassio_multicast is repeating it"
 else
     bashio::log.info "LAN mDNS reaching us   : none seen in ${mdns_listen_secs}s"
