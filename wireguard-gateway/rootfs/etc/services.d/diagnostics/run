@@ -1,0 +1,88 @@
+#!/command/with-contenv bashio
+# ==============================================================================
+# WireGuard Gateway — startup diagnostics.
+#
+# Reports the facts that decide how tunnel→LAN traffic can be carried, because
+# they cannot be determined anywhere but on the actual HA box:
+#
+#   * net.ipv4.ip_forward is NOT a fixed container default. A new network
+#     namespace COPIES init_net's devconf at creation (kernel devinet.c,
+#     devinet_init_net), so this container inherits whatever the host had when
+#     Supervisor created it. Docker normally enables forwarding on the host, so
+#     this may already be 1 — in which case kernel routing wg0→LAN needs only
+#     NET_ADMIN, which this add-on already has, and no privileged mode.
+#   * Whether /proc/sys is writable (it is read-only without full_access, so a
+#     0 here cannot be changed from inside).
+#   * Whether LAN mDNS actually reaches this container. Supervisor runs an
+#     `hassio_multicast` plugin (mdns-repeater, host-networked) that repeats
+#     mDNS between the host LAN and the Docker bridge — if that is working,
+#     traffic shows up below and device discovery can be built on it.
+#
+# Logs once, then idles (exiting would make s6 restart-loop the service).
+# ==============================================================================
+declare lan_if lan_addr fwd fwd_settable procsys mdns_bytes
+declare mdns_listen_secs=10
+
+bashio::log.info "──────── WireGuard Gateway diagnostics ────────"
+
+# --- /proc/sys and forwarding -------------------------------------------------
+if grep -qE ' /proc/sys [^ ]+ [^ ]*\bro\b' /proc/mounts; then
+    procsys="read-only (no full_access)"
+else
+    procsys="writable"
+fi
+
+fwd=$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo "?")
+
+# Prove writability without changing anything: write the value back unchanged.
+if [[ "${fwd}" != "?" ]] && sysctl -w "net.ipv4.ip_forward=${fwd}" >/dev/null 2>&1; then
+    fwd_settable="yes"
+else
+    fwd_settable="no"
+fi
+
+bashio::log.info "/proc/sys              : ${procsys}"
+bashio::log.info "net.ipv4.ip_forward    : ${fwd} (settable from here: ${fwd_settable})"
+
+if [[ "${fwd}" == "1" ]]; then
+    bashio::log.info "  → kernel routing wg0→LAN is POSSIBLE with the capabilities we already have."
+elif [[ "${fwd_settable}" == "yes" ]]; then
+    bashio::log.info "  → forwarding is off but settable; kernel routing wg0→LAN is POSSIBLE."
+else
+    bashio::log.info "  → forwarding is off and cannot be set; tunnel→LAN needs a userspace path"
+    bashio::log.info "    (port relays, or a transparent proxy) unless full_access is granted."
+fi
+
+# --- iptables -----------------------------------------------------------------
+if iptables -t nat -S >/dev/null 2>&1; then
+    bashio::log.info "iptables nat table     : usable"
+else
+    bashio::log.info "iptables nat table     : UNAVAILABLE"
+fi
+
+# --- LAN side -----------------------------------------------------------------
+lan_if=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+if [[ -n "${lan_if}" ]]; then
+    lan_addr=$(ip -4 -oneline addr show dev "${lan_if}" 2>/dev/null | awk '{print $4}' | head -n1)
+    bashio::log.info "LAN-side interface     : ${lan_if} ${lan_addr}"
+else
+    lan_if="eth0"
+    bashio::log.info "LAN-side interface     : none found (no default route?); assuming eth0"
+fi
+
+# --- is HA's multicast plugin delivering LAN mDNS to us? ----------------------
+bashio::log.info "Listening ${mdns_listen_secs}s for LAN mDNS on ${lan_if}..."
+mdns_bytes=$(timeout "${mdns_listen_secs}" socat -u \
+    "UDP4-RECV:5353,ip-add-membership=224.0.0.251:${lan_if},reuseaddr" - 2>/dev/null \
+    | wc -c || echo 0)
+
+if [[ "${mdns_bytes:-0}" -gt 0 ]]; then
+    bashio::log.info "LAN mDNS reaching us   : YES (${mdns_bytes} bytes) — hassio_multicast is repeating it"
+else
+    bashio::log.info "LAN mDNS reaching us   : none seen in ${mdns_listen_secs}s"
+    bashio::log.info "  → quiet LANs can look like this; it is not proof the plugin is broken."
+fi
+
+bashio::log.info "───────────────────────────────────────────────"
+
+exec sleep infinity

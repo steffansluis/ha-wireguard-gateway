@@ -116,6 +116,20 @@ Chromecast connect **back** to your client, and it has no route into the tunnel.
 `PROTOTYPE-NOTES.md` has the verified details and why a plain avahi *reflector*
 is the wrong tool here.
 
+## Startup diagnostics
+The add-on logs a short diagnostics block at startup reporting whether
+`net.ipv4.ip_forward` is on, whether `/proc/sys` is writable, whether the
+`iptables` nat table is usable, and whether LAN mDNS is reaching the container
+via Supervisor's `hassio_multicast` plugin.
+
+These decide how tunnel→LAN traffic *can* be carried, and they can only be
+answered on the actual HA box: `ip_forward` is **not** a fixed container default
+— a new network namespace copies `init_net`'s devconf when it is created (kernel
+`devinet.c`, `devinet_init_net`), so the add-on inherits whatever the host had at
+that moment. Docker normally enables forwarding on the host, so it may well
+already be `1`, in which case kernel routing needs nothing this add-on does not
+already have.
+
 ## Adding more relayed ports
 Declare the port in `config.yaml` (`ports:` + `ports_description:`) and add a
 second s6 service under `rootfs/etc/services.d/` running another `socat` line to
