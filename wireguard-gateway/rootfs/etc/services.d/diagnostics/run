@@ -88,6 +88,37 @@ else
     bashio::log.info "  → quiet LANs can look like this; it is not proof the plugin is broken."
 fi
 
+# --- which peer claims the mDNS group? ----------------------------------------
+# WireGuard resolves a destination to exactly ONE peer, so 224.0.0.251 can only
+# ever be delivered to whichever peer lists it. If two peers list it the last one
+# configured silently wins, and if none do, announcements die with -ENOKEY. This
+# is the single most common reason discovery "just doesn't work", and it cannot
+# be seen without a shell in this container — so report it here.
+for _ in $(seq 1 15); do
+    ip link show wg0 >/dev/null 2>&1 && break
+    sleep 2
+done
+
+if ip link show wg0 >/dev/null 2>&1; then
+    declare mcast_peer=""
+    while read -r pubkey ips; do
+        [[ -z "${pubkey}" ]] && continue
+        bashio::log.info "peer ${pubkey:0:12}…  allowed-ips: ${ips}"
+        [[ "${ips}" == *"224.0.0.251"* ]] && mcast_peer="${pubkey:0:12}…"
+    done < <(wg show wg0 allowed-ips 2>/dev/null)
+
+    if [[ -n "${mcast_peer}" ]]; then
+        bashio::log.info "mDNS group 224.0.0.251 → peer ${mcast_peer}"
+        bashio::log.info "  → only THAT peer can receive mDNS announcements over the tunnel."
+    else
+        bashio::log.info "mDNS group 224.0.0.251 : claimed by NO peer"
+        bashio::log.info "  → announcements will be dropped with -ENOKEY; add 224.0.0.251/32 to"
+        bashio::log.info "    the peer's allowed_ips ALONGSIDE its own /32 (it replaces, not extends)."
+    fi
+else
+    bashio::log.info "wg0 did not appear within 30s; skipping peer report."
+fi
+
 bashio::log.info "───────────────────────────────────────────────"
 
 exec sleep infinity

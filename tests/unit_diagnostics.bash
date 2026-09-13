@@ -65,4 +65,34 @@ check "reports a routing verdict"  '[[ "$out" == *"kernel routing wg0"* || "$out
 check "reports iptables nat"       '[[ "$out" == *"iptables nat table"* ]]'
 check "reports the LAN interface"  '[[ "$out" == *"eth0"* ]]'
 
+echo "== D4. reports which peer claims the mDNS group =="
+cat > "$TESTROOT/bin/wg" <<'X'
+#!/bin/bash
+[ "$3" = "allowed-ips" ] || exit 0
+printf 'AAAAkey1\t172.27.66.2/32\n'
+printf 'BBBBkey2\t172.27.66.3/32 224.0.0.251/32\n'
+X
+chmod +x "$TESTROOT/bin/wg"
+cat > "$TESTROOT/bin/socat" <<'X'
+#!/bin/bash
+exit 143
+X
+chmod +x "$TESTROOT/bin/socat"
+out=$(FAKE_WG_UP=1 run_diag)
+check "lists each peer"            '[[ "$out" == *"allowed-ips: 172.27.66.3/32 224.0.0.251/32"* ]]'
+check "names the multicast peer"   '[[ "$out" == *"mDNS group 224.0.0.251 → peer BBBBkey2"* ]]'
+check "explains the one-peer rule" '[[ "$out" == *"only THAT peer"* ]]'
+
+echo "== D5. warns when NO peer claims the group =="
+cat > "$TESTROOT/bin/wg" <<'X'
+#!/bin/bash
+[ "$3" = "allowed-ips" ] || exit 0
+printf 'AAAAkey1\t172.27.66.2/32\n'
+X
+chmod +x "$TESTROOT/bin/wg"
+out=$(FAKE_WG_UP=1 run_diag)
+check "says no peer claims it"     '[[ "$out" == *"claimed by NO peer"* ]]'
+check "mentions -ENOKEY"           '[[ "$out" == *"ENOKEY"* ]]'
+check "warns allowed_ips replaces" '[[ "$out" == *"replaces, not extends"* ]]'
+
 summary

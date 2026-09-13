@@ -37,7 +37,7 @@
 # 192.168.x.x record, which no client can route to. See PROTOTYPE-NOTES.md.
 
 name: WireGuard Gateway
-version: "1.2.2"
+version: "1.2.3"
 slug: wireguard_gateway
 description: >-
   WireGuard (drop-in) + userspace TCP relays both ways: LAN clients reach a
